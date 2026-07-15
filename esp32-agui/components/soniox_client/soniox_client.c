@@ -283,6 +283,20 @@ esp_err_t soniox_client_init(void)
     return ESP_OK;
 }
 
+void soniox_client_deinit(void)
+{
+    if (s_active) {
+        ESP_LOGW(TAG, "deinit while session active — stop first");
+        soniox_session_stop();
+    }
+    if (s_mic) {
+        if (s_mic_open) { esp_codec_dev_close(s_mic); s_mic_open = false; }
+        esp_codec_dev_delete(s_mic);
+        s_mic = NULL;
+        ESP_LOGI(TAG, "mic released");
+    }
+}
+
 // Idle low-power: stop the mic codec when idle so the I2S RX channel is disabled and releases its
 // NO_LIGHT_SLEEP lock (a running I2S blocks light sleep). esp_codec_dev_close() disables the channel;
 // mic_start() reopens it (re-asserting the 30 dB gain) before a turn. Both idempotent.
@@ -319,6 +333,7 @@ esp_err_t soniox_session_start(const soniox_cfg_t *cfg,
         strlcpy(s_api_key, cfg->api_key, sizeof(s_api_key));
     } else if (!app_cfg_get(APP_CFG_SONIOX_KEY, s_api_key, sizeof(s_api_key))) {
         ESP_LOGE(TAG, "no usable Soniox API key (missing or too long) — re-enter via the portal");
+        strlcpy(s_last_error, "no Soniox API key", sizeof s_last_error);
         xSemaphoreGive(s_lock);
         return ESP_ERR_NOT_FOUND;
     }

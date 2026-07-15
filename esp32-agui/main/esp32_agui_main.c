@@ -27,8 +27,9 @@
 
 #include "net_prov.h"
 #include "app_cfg.h"
-#include "soniox_client.h"
-#include "soniox_tts_client.h"
+#include "speech_stt.h"
+#include "speech_tts.h"
+#include "speech_cfg.h"
 #include "agui_client.h"
 #include "device_tools.h"
 #include "chat_ui.h"
@@ -40,6 +41,8 @@ static const char *TAG = "esp32_agui";
 
 #define PTT_GPIO    0                 // BOOT button: strapping pin at RESET only; normal input at runtime
 #define IDLE_HINT   "Hold Top Button to talk"
+#define PTT_MAX_LISTEN_MS 30000       // watchdog: force-stop a hold that never sees its release (a touch
+                                      // PRESS_LOST or a stuck/phantom touch) so it can't wedge "Listening..."
 
 static QueueHandle_t s_ptt_q;          // button events: 1 = press (down), 0 = release (up)
 static volatile bool s_listening;      // a hold is in progress
@@ -110,7 +113,7 @@ static volatile bool s_aborting;
 #define PEND_MAX            4      // max client tool calls captured per run
 #define TOOL_ID_MAX        64
 #define TOOL_NAME_MAX      48
-#define TOOL_ARGS_MAX     512
+#define TOOL_ARGS_MAX    1024   // show_image URLs can be long Fly/CDN paths
 
 typedef struct {
     char id[TOOL_ID_MAX];
@@ -141,9 +144,9 @@ static void h_text_delta(const char *d, void *c)
         // on ptt_task, so open() briefly stalls the SSE — lossless). If it can't open (e.g. concurrent-
         // TLS OOM), s_tts_streaming stays false and we fall back to batch after the run.
         if (!s_tts_streaming) {
-            if (soniox_tts_open() == ESP_OK) s_tts_streaming = true;
+            if (speech_tts_open() == ESP_OK) s_tts_streaming = true;
         }
-        if (s_tts_streaming) soniox_tts_feed(d);
+        if (s_tts_streaming) speech_tts_feed(d);
         // Always also buffer the whole reply: the batch fallback for a delta-less / open-failed turn.
         size_t dl = strlen(d);
         if (s_tts_len + dl < sizeof s_tts_text) {
@@ -219,6 +222,9 @@ static void run_agent_turn(const char *text)
     }
     bool have_tok = app_cfg_get(APP_CFG_AGUI_TOKEN, token, sizeof token);
 
+    s_aborting       = false;                      // clear any stale barge-in flag BEFORE we become
+                                                   // interruptible (a dropped barge-in press could
+                                                   // otherwise leave it set → this turn bails silently)
     s_responding     = true;                       // P-c: a BOOT press from here on is a barge-in
     s_assist_started = false;
     s_run_error      = false;
@@ -272,14 +278,14 @@ static void run_agent_turn(const char *text)
 
     cJSON_Delete(tools);                           // cJSON_Delete(NULL) is safe
     if (s_aborting || s_run_error) {               // barge-in or real error → tear down any live stream
-        if (s_tts_streaming) { soniox_tts_cancel(); soniox_tts_wait_drained(3000); }  // BIT_CANCEL → quick close + unlock
+        if (s_tts_streaming) { speech_tts_cancel(); speech_tts_wait_drained(3000); }  // BIT_CANCEL → quick close + unlock
         s_responding = false;
         return;                                    // abort: new turn owns the UI; error: keep "Error" up
     }
     if (s_tts_streaming) {                          // P-b: the reply streamed live → finalize it
         chat_ui_status("Speaking...");
-        soniox_tts_finish();                        // text_end:true ONCE for the whole turn
-        soniox_tts_wait_drained(30000);             // play out the tail (30 s no-audio stall cap, not total)
+        speech_tts_finish();                        // text_end:true ONCE for the whole turn
+        speech_tts_wait_drained(30000);             // play out the tail (30 s no-audio stall cap, not total)
         if (s_aborting) { s_responding = false; return; }  // barged in during the spoken tail
     } else if (s_tts_len > 0) {                     // delta-less / streaming-open-failed → P-a batch fallback
         chat_ui_status("Speaking...");
@@ -292,7 +298,7 @@ static void run_agent_turn(const char *text)
 
 // ---- PTT "go ahead and talk" beep -------------------------------------------------------------
 // A short, subtle sine cue played on the ES8311 speaker the instant a hold starts. It plays from
-// ptt_task BEFORE soniox_session_start() creates capture_task, so it never glitches an in-flight
+// ptt_task BEFORE speech_stt_session_start() creates capture_task, so it never glitches an in-flight
 // mic read. The speaker is a second esp_codec_dev OUT handle that coexists with the always-open mic
 // IN handle on the single ES8311; both MUST use the same 16k/16/1 format (the shared codec/I2S
 // clock's last set_fs wins — and it is NOT auto-enforced, so BEEP_SR is hard-pinned). Opening the
@@ -319,6 +325,10 @@ static void run_agent_turn(const char *text)
 #endif
 
 static esp_codec_dev_handle_t s_spk;              // speaker OUT handle, opened once and kept open
+// Declared here (used by the speaker helpers below): it guards s_spk close (lp_idle, screen-power task)
+// against beep/vol-tick writes, and doubles as the low-power suspend/resume critical section. Created in
+// power_mgmt_start(), which runs before ptt_task/timers, so it's non-NULL by the time any of them write.
+static SemaphoreHandle_t      s_lp_mutex;
 static int16_t s_cue_pcm[BEEP_SAMPLES];           // PTT cue (subtle)
 static int16_t s_alarm_pcm[BEEP_SAMPLES];         // timer alarm (loud, higher)
 static bool    s_beep_ready;
@@ -373,9 +383,13 @@ static void play_beep(const int16_t *pcm)
         fill_tone(s_cue_pcm, CUE_FREQ, CUE_AMPL);   // alarm buffer at its current escalation level
         s_beep_ready = true;
     }
-    if (!spk_ensure()) return;
-    spk_set_vol(BEEP_VOL);
-    esp_codec_dev_write(s_spk, (int16_t *)pcm, BEEP_SAMPLES * sizeof(int16_t));   // API wants non-const
+    // Hold s_lp_mutex across ensure+write so lp_idle (screen-power task) can't close s_spk mid-write.
+    if (s_lp_mutex) xSemaphoreTake(s_lp_mutex, portMAX_DELAY);
+    if (spk_ensure()) {
+        spk_set_vol(BEEP_VOL);
+        esp_codec_dev_write(s_spk, (int16_t *)pcm, BEEP_SAMPLES * sizeof(int16_t));   // API wants non-const
+    }
+    if (s_lp_mutex) xSemaphoreGive(s_lp_mutex);
 }
 
 static void play_ptt_beep(void) { play_beep(s_cue_pcm); }   // PTT "go ahead" cue (existing call sites)
@@ -392,7 +406,7 @@ static void tts_pcm_write(const void *pcm, size_t bytes)
 
 // Batch fallback used when streaming didn't open (delta-less / open-failed run). Volume is handled by
 // the sink (tts_pcm_write), so this is just the blocking speak.
-static void tts_speak_reply(const char *text) { soniox_tts_speak(text); }
+static void tts_speak_reply(const char *text) { speech_tts_speak(text); }
 
 // --- Volume control -----------------------------------------------------------------------------
 // BOOT single-click = volume up, PWR short-press = volume down. The button/PWR callbacks just bump
@@ -418,9 +432,12 @@ static void vol_bump(int delta)             // runs in a button/screen cb — in
 static void play_vol_tick(void)
 {
     if (!s_beep_ready) { fill_tone(s_cue_pcm, CUE_FREQ, CUE_AMPL); s_beep_ready = true; }
-    if (!spk_ensure()) return;
-    spk_set_vol(s_tts_vol);
-    esp_codec_dev_write(s_spk, s_cue_pcm, BEEP_SAMPLES * sizeof(int16_t));
+    if (s_lp_mutex) xSemaphoreTake(s_lp_mutex, portMAX_DELAY);   // vs lp_idle closing s_spk mid-write
+    if (spk_ensure()) {
+        spk_set_vol(s_tts_vol);
+        esp_codec_dev_write(s_spk, s_cue_pcm, BEEP_SAMPLES * sizeof(int16_t));
+    }
+    if (s_lp_mutex) xSemaphoreGive(s_lp_mutex);
 }
 
 static void vol_feedback(void)              // ptt_task ev=3/4 handler
@@ -441,7 +458,8 @@ static void vol_feedback(void)              // ptt_task ev=3/4 handler
 // lp_idle sheds WiFi + the codec and releases the lock so the CPU light-sleeps; lp_wake reverses it.
 // Plugged-in stays fully on (lp_idle is a no-op on USB), so no latency cost there.
 static volatile bool        s_lp_suspended;
-static SemaphoreHandle_t    s_lp_mutex;
+static volatile bool        s_alarm_ringing;   // a ringing timer owns the speaker → gate lp_idle off it
+// s_lp_mutex is declared earlier (near s_spk) so the speaker helpers can serialize against lp_idle.
 static esp_pm_lock_handle_t s_lp_lock;     // NO_LIGHT_SLEEP — HELD while active, released only when idle
 static esp_pm_lock_handle_t s_cpu_lock;    // CPU_FREQ_MAX  — HELD only for the duration of a turn (latency)
 
@@ -452,7 +470,7 @@ static void lp_wake(void)   // bring WiFi + codec back if shed; exactly-once
     if (s_lp_suspended) {
         s_lp_suspended = false;
         if (s_lp_lock) esp_pm_lock_acquire(s_lp_lock);   // no light sleep while active
-        soniox_client_mic_start();                       // re-enable the mic I2S (+ gain) for the turn
+        speech_stt_mic_start();                       // re-enable the mic I2S (+ gain) for the turn
         net_wifi_resume();
     }
     xSemaphoreGive(s_lp_mutex);
@@ -461,11 +479,11 @@ static void lp_wake(void)   // bring WiFi + codec back if shed; exactly-once
 static void lp_idle(void)   // shed everything when idle — only on battery (plugged-in stays connected)
 {
     // Never shed mid-response (a long spoken reply can outlast the 60 s screen-idle blank).
-    if (!s_lp_mutex || s_lp_suspended || s_responding || !device_tools_on_battery()) return;
+    if (!s_lp_mutex || s_lp_suspended || s_responding || s_alarm_ringing || !device_tools_on_battery()) return;
     xSemaphoreTake(s_lp_mutex, portMAX_DELAY);
     if (!s_lp_suspended) {
         s_lp_suspended = true;
-        soniox_client_mic_stop();                                // disable the mic I2S (RX)
+        speech_stt_mic_stop();                                // disable the mic I2S (RX)
         if (s_spk) { esp_codec_dev_close(s_spk); s_spk = NULL; s_spk_vol = -1; } // disable the speaker I2S (TX)
         net_wifi_suspend();
         if (s_lp_lock) esp_pm_lock_release(s_lp_lock);           // WiFi+I2S now off → allow light sleep
@@ -505,9 +523,25 @@ static void turn_perf(bool on)
 // PTT state machine: press → open STT + stream; release → stop, assemble the utterance, run it.
 static void ptt_task(void *arg)
 {
+    int64_t listen_since = 0;                          // us when the current hold started (0 = not listening)
     for (;;) {
         int ev;
-        if (xQueueReceive(s_ptt_q, &ev, portMAX_DELAY) != pdTRUE) continue;
+        // While a hold is in progress, wake every second to enforce the max-listen watchdog: a hold that
+        // never sees its release — a touch PRESS_LOST, or a stuck/phantom touch that never lifts — must
+        // not wedge the device in "Listening..." forever. When idle, block until the next event.
+        TickType_t wait = s_listening ? pdMS_TO_TICKS(1000) : portMAX_DELAY;
+        if (xQueueReceive(s_ptt_q, &ev, wait) != pdTRUE) {
+            if (s_listening && listen_since &&
+                esp_timer_get_time() - listen_since > (int64_t)PTT_MAX_LISTEN_MS * 1000) {
+                ESP_LOGW(TAG, "PTT watchdog: no release after %d ms — auto-stopping", PTT_MAX_LISTEN_MS);
+                s_listening = false;
+                listen_since = 0;
+                speech_stt_session_stop();             // discard the phantom turn; nothing to send
+                turn_perf(false);
+                chat_ui_status(IDLE_HINT);
+            }
+            continue;
+        }
 
         if (ev == 1 && !s_listening) {                 // PRESS (incl. a barge-in restart)
             s_aborting   = false;                      // P-c: consume the barge-in flags for the new turn
@@ -515,32 +549,60 @@ static void ptt_task(void *arg)
             s_ptt_final[0] = '\0';
             s_ptt_run[0]   = '\0';
             s_listening = true;
+            listen_since = esp_timer_get_time();       // arm the watchdog for this hold
             lp_wake();                                 // woke from battery-idle? bring WiFi + codec back…
             if (!net_is_connected()) {                 // …and wait for the link before streaming to Soniox
-                chat_ui_status("Connecting...");
+                chat_ui_status("WiFi...");
                 for (int i = 0; i < 100 && !net_is_connected(); i++) vTaskDelay(pdMS_TO_TICKS(50)); // ~5s
             }
             if (!net_is_connected()) {                 // gave up → don't open a doomed session
                 s_listening = false;
+                listen_since = 0;
                 chat_ui_status("No WiFi");
                 ESP_LOGW(TAG, "wake: WiFi did not reconnect");
                 continue;
             }
             turn_perf(true);                           // low-latency WiFi + 240 MHz CPU for the whole turn
+            // TLS to Deepgram/AG-UI needs a real wall clock (cert validity). Hotspots often block NTP;
+            // sync before opening WSS or the session fails silently / hangs on handshake.
+            if (!net_time_synced()) {
+                chat_ui_status("Syncing clock...");
+                net_time_http_fallback();
+                for (int i = 0; i < 40 && !net_time_synced(); i++)  // ~2s more for late SNTP
+                    vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            if (!net_time_synced()) {
+                s_listening = false;
+                listen_since = 0;
+                turn_perf(false);
+                chat_ui_status("No clock — enable phone data");
+                ESP_LOGW(TAG, "PTT aborted: wall clock not synced (TLS will fail)");
+                continue;
+            }
             chat_ui_status("Listening...");
             play_ptt_beep();                           // "go ahead" cue; plays & returns before capture starts
-            soniox_cfg_t scfg = { 0 };                 // api_key from NVS
-            if (soniox_session_start(&scfg, on_partial, on_turn, NULL) != ESP_OK) {
+            speech_stt_cfg_t scfg = { 0 };               // api_key from NVS via speech_cfg
+            esp_err_t stt_err = speech_stt_session_start(&scfg, on_partial, on_turn, NULL);
+            if (stt_err != ESP_OK) {
                 s_listening = false;
+                listen_since = 0;
                 turn_perf(false);                      // no turn will run; restore power-save now
-                chat_ui_status("STT error");
-                ESP_LOGE(TAG, "STT failed to start");
+                const char *why = speech_stt_last_error();
+                if (stt_err == ESP_ERR_NOT_FOUND)
+                    chat_ui_status("No STT key — open setup");
+                else if (why && why[0])
+                    chat_ui_status(why);
+                else
+                    chat_ui_status("STT error");
+                ESP_LOGE(TAG, "STT failed to start (%s): %s",
+                         esp_err_to_name(stt_err), why ? why : "(no detail)");
             }
         } else if (ev == 0 && s_listening) {           // RELEASE
             s_listening = false;
-            soniox_session_stop();                     // ws task is gone after this; buffers are stable
-            if (soniox_last_error()) {                 // STT upload/transport died (e.g. hotspot congestion)
-                ESP_LOGW(TAG, "STT failed: %s", soniox_last_error());
+            listen_since = 0;
+            speech_stt_session_stop();                     // ws task is gone after this; buffers are stable
+            if (speech_stt_last_error()) {                 // STT upload/transport died (e.g. hotspot congestion)
+                ESP_LOGW(TAG, "STT failed: %s", speech_stt_last_error());
                 chat_ui_status("Network — hold to retry");   // don't silently drop the turn
                 turn_perf(false);
                 continue;
@@ -589,7 +651,7 @@ static void ptt_down_cb(void *btn, void *ctx)
         ESP_LOGI(TAG, "barge-in: aborting active reply");
         s_aborting = true;               // set BEFORE agui_abort so h_error (fires inline) suppresses "Error"
         agui_abort();                    // cancel the AG-UI run (no-op if already past it)
-        soniox_tts_cancel();             // stop TTS playback (no-op if not speaking)
+        speech_tts_cancel();             // stop TTS playback (no-op if not speaking)
     }
     int e = 1; xQueueSend(s_ptt_q, &e, 0);   // enqueue the press; ptt_task starts a fresh turn once unblocked
 }
@@ -607,7 +669,7 @@ static void talk_cb(int ev, void *ctx)
         ESP_LOGI(TAG, "barge-in (touch): aborting active reply");
         s_aborting = true;
         agui_abort();
-        soniox_tts_cancel();
+        speech_tts_cancel();
     }
     int e = ev; xQueueSend(s_ptt_q, &e, 0);
 }
@@ -620,7 +682,7 @@ static esp_err_t ptt_button_init(void)
     // BOOT: a quick TAP = volume up; a HOLD (>= long_press_time) = push-to-talk (fallback to the
     // touchscreen invoke); a DOUBLE-tap = setup portal. SINGLE_CLICK waits out the double-click window,
     // so a double-tap fires the portal only (no stray volume bump).
-    button_config_t bcfg = { .long_press_time = 300 };
+    button_config_t bcfg = { .long_press_time = 450 };  // ms — avoid accidental PTT on volume taps
     button_gpio_config_t gcfg = { .gpio_num = PTT_GPIO, .active_level = 0 };   // BOOT pulls GPIO0 low
     button_handle_t btn;
     esp_err_t err = iot_button_new_gpio_device(&bcfg, &gcfg, &btn);
@@ -660,6 +722,7 @@ static bool alarm_dismiss_tap(bool *armed)
 static void run_timer_alarm(const char *label)
 {
     chat_ui_note_activity();
+    s_alarm_ringing = true;                  // keep lp_idle from closing the speaker between beeps
     chat_ui_alarm_set(true);                 // black overlay + red ring; suspends the idle saver
 
     int64_t start = esp_timer_get_time();
@@ -685,6 +748,7 @@ static void run_timer_alarm(const char *label)
         cycle++;
     }
     chat_ui_alarm_set(false);                // remove overlay; resume saver; screen on
+    s_alarm_ringing = false;
     bsp_display_brightness_set(ALARM_BRIGHT);
     char msg[72];
     snprintf(msg, sizeof msg, "Timer done%s%s", label[0] ? ": " : "", label);
@@ -711,13 +775,22 @@ void app_main(void)
 
     device_tools_init();
     chat_ui_init();
+    device_tools_set_show_image_handler(chat_ui_show_image);
     agui_client_init();
 
     // Provision until we have WiFi + Soniox key + AG-UI URL.
     ESP_ERROR_CHECK(net_prov_init());
     for (;;) {
-        bool wifi_ok = net_is_connected() || (net_connect_saved(15000) == ESP_OK);
-        bool key_ok  = app_cfg_has(APP_CFG_SONIOX_KEY);
+        // Guest/AP can flake once after a reset; retry before opening the SoftAP setup portal.
+        bool wifi_ok = net_is_connected();
+        if (!wifi_ok) {
+            chat_ui_status("WiFi...");
+            for (int attempt = 0; attempt < 3 && !wifi_ok; attempt++) {
+                if (attempt) vTaskDelay(pdMS_TO_TICKS(1500));
+                wifi_ok = (net_connect_saved(12000) == ESP_OK);
+            }
+        }
+        bool key_ok  = speech_cfg_has_key();
         bool url_ok  = app_cfg_has(APP_CFG_AGUI_URL);
         if (wifi_ok && key_ok && url_ok) break;
         chat_ui_status("Setup: join 'AMOLED-setup'");
@@ -729,11 +802,14 @@ void app_main(void)
     net_start_auto_reconnect();
     apply_timezone();                  // P5: load POSIX TZ (default UTC0) for local_time
     net_sntp_start();                  // P5: sync wall-clock time for ambient context (local_time)
-    ESP_LOGI(TAG, "network + keys ready");
+    // Kick HTTP time fallback immediately (don't wait for first heartbeat) — phone hotspots often
+    // block NTP, and TLS to Deepgram/AG-UI needs a real clock before the first PTT.
+    if (!net_time_synced()) net_time_http_fallback();
+    ESP_LOGI(TAG, "network + keys ready (clock %s)", net_time_synced() ? "ok" : "pending");
 
     // Bring the mic up now; the Soniox WSS opens only on a PTT press.
-    if (soniox_client_init() != ESP_OK) ESP_LOGE(TAG, "mic init failed");
-    if (soniox_tts_init(tts_pcm_write) != ESP_OK) ESP_LOGE(TAG, "tts init failed");  // P-a: spoken replies
+    if (speech_stt_init() != ESP_OK) ESP_LOGE(TAG, "mic init failed");
+    if (speech_tts_init(tts_pcm_write) != ESP_OK) ESP_LOGE(TAG, "tts init failed");  // P-a: spoken replies
 
     // Spoken-reply volume from NVS (set by the volume buttons); default VOL_DEFAULT if unset.
     { char v[8]; if (app_cfg_get(APP_CFG_TTS_VOL, v, sizeof v)) { int n = atoi(v); if (n >= 0 && n <= 100) s_tts_vol = n; } }
