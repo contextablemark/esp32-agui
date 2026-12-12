@@ -9,6 +9,7 @@
 #include "soniox_tts_client.h"
 
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -55,6 +56,7 @@ static SemaphoreHandle_t              s_lock;
 static char                          *s_rx;       // WS message reassembly (PSRAM)
 static size_t                         s_rx_total;
 static char                           s_api_key[APP_CFG_VAL_MAX];
+static char                           s_auth_hdr[APP_CFG_VAL_MAX + 40]; // "Authorization: Bearer <key>\r\n" for the WS handshake
 static char                           s_voice[APP_CFG_VAL_MAX];   // portal-selected TTS voice (default Adrian)
 
 // ---- drain task: ring -> speaker, at real time -----------------------------
@@ -226,8 +228,11 @@ esp_err_t soniox_tts_open(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
+    // Soniox: authenticate on the handshake (first-message api_key refused after 2027-01-15).
+    snprintf(s_auth_hdr, sizeof(s_auth_hdr), "Authorization: Bearer ***", s_api_key);
     esp_websocket_client_config_t wcfg = {
         .uri = TTS_ENDPOINT,
+        .headers = s_auth_hdr,
         .buffer_size = WS_BUFFER_BYTES,
         .task_stack = 8192,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -247,7 +252,6 @@ esp_err_t soniox_tts_open(void)
     if (!(b & BIT_CONNECTED)) { ESP_LOGW(TAG, "tts connect failed/timeout → batch"); ws_teardown(); xSemaphoreGive(s_lock); return ESP_FAIL; }
 
     cJSON *c = cJSON_CreateObject();
-    cJSON_AddStringToObject(c, "api_key", s_api_key);
     cJSON_AddStringToObject(c, "stream_id", TTS_STREAM_ID);
     cJSON_AddStringToObject(c, "model", TTS_MODEL);
     cJSON_AddStringToObject(c, "language", "en");

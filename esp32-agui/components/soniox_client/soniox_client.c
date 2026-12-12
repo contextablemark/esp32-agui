@@ -4,6 +4,7 @@
 #include "app_cfg.h"
 
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -54,6 +55,7 @@ static soniox_turn_cb    s_turn_cb;
 static void             *s_ctx;
 
 static char s_api_key[APP_CFG_VAL_MAX];
+static char s_auth_hdr[APP_CFG_VAL_MAX + 40]; // "Authorization: Bearer <key>\r\n" for the WS handshake
 static char s_model[32];
 static int  s_sr;
 static char s_committed[COMMITTED_MAX];   // touched only from the ws task
@@ -162,7 +164,6 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 static esp_err_t send_config_frame(void)
 {
     cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "api_key", s_api_key);
     cJSON_AddStringToObject(root, "model", s_model);
     cJSON_AddStringToObject(root, "audio_format", "pcm_s16le");
     cJSON_AddNumberToObject(root, "sample_rate", s_sr);
@@ -335,8 +336,11 @@ esp_err_t soniox_session_start(const soniox_cfg_t *cfg,
     xSemaphoreTake(s_send_done, 0);
     xStreamBufferReset(s_audio_sb);   // discard any audio left from a prior session
 
+    // Soniox: authenticate on the handshake (first-message api_key refused after 2027-01-15).
+    snprintf(s_auth_hdr, sizeof(s_auth_hdr), "Authorization: Bearer ***", s_api_key);
     esp_websocket_client_config_t wcfg = {
         .uri = endpoint,
+        .headers = s_auth_hdr,
         .buffer_size = WS_BUFFER_BYTES,   // big enough that one batched audio send = one transport write
         .task_stack = 8192,
         .crt_bundle_attach = esp_crt_bundle_attach,
